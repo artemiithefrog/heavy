@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""heavy: a queue for heavy commands (builds, tests, simulators) on one Mac.
+
+  heavy swift test             run it as soon as a slot is free (2 slots by default)
+  heavy -n 1 xcodebuild ...    use a different limit for this command
+  heavy status                 show what is running and what is waiting
+
+Slots are shared by every terminal, agent and worktree of the current user.
+A slot is freed when the command ends, even if it was killed. The exit code is
+the command's own.
+
+heavy inside heavy runs at once: the parent already holds the slot.
+
+Environment:
+  HEAVY_SLOTS   default number of slots (2)
+  HEAVY_DIR     where slots and the queue live (~/.cache/heavy)
+"""
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+DIR = os.environ.get("HEAVY_DIR") or os.path.expanduser("~/.cache/heavy")
+QUEUE = os.path.join(DIR, "queue")
+MAX_SLOTS = 8
+SLOTS = max(1, min(MAX_SLOTS, int(os.environ.get("HEAVY_SLOTS", "2"))))
+POLL_SECONDS = 2
+HELD_ENV = "HEAVY_HELD"  # set for the command, so a nested heavy doesn't wait for itself
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def describe(cmd):
+    return {
+        "pid": os.getpid(),
+        "cwd": os.getcwd().replace(os.path.expanduser("~"), "~"),
+        "cmd": " ".join(cmd)[:200],
+        "since": time.time(),
+    }
+
+
+def waiting():
+    """Live tickets in arrival order. Tickets of dead processes are removed."""
+    tickets = []
+    for name in sorted(os.listdir(QUEUE)):
+        try:
+            pid = int(name.split("-")[1])
+        except (IndexError, ValueError):
+            continue
+        if alive(pid):
+            tickets.append(name)
+        else:
+            try:
+                os.remove(os.path.join(QUEUE, name))
+            except FileNotFoundError:
+                pass
+    return tickets
+
+
+def try_slot(slots, meta):
+    """Take a free slot. The slot is held for as long as the returned descriptor is open."""
+    for i in range(slots):
+        fd = os.open(os.path.join(DIR, f"slot{i}"), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            continue
+        os.ftruncate(fd, 0)
+        os.write(fd, json.dumps(meta, ensure_ascii=False).encode())
+        return fd
+    return None
+
+
+def held():
+    """What the busy slots are running."""
+    busy = []
+    for i in range(MAX_SLOTS):
+        path = os.path.join(DIR, f"slot{i}")
+        if not os.path.exists(path):
+            continue
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            try:
+                with open(path) as f:
+                    busy.append(json.loads(f.read() or "{}"))
+            except ValueError:
+                busy.append({})
+        finally:
+            os.close(fd)
+    return busy
+
+
+def acquire(meta, slots, on_wait):
+    """Wait for a slot, first come first served. Calls on_wait(ahead, busy) when the place changes."""
+    ticket = f"{time.time():017.6f}-{os.getpid()}"
+    path = os.path.join(QUEUE, ticket)
+    with open(path, "w") as f:
+        json.dump(meta, f, ensure_ascii=False)
+    told = None
+    try:
+        while True:
+            queue = waiting()
+            ahead = queue.index(ticket) if ticket in queue else 0
+            busy = len(held())
+            if ahead < slots - busy:
+                meta["since"] = time.time()
+                fd = try_slot(slots, meta)
+                if fd is not None:
+                    return fd
+            if ahead != told:
+                on_wait(ahead, busy)
+                told = ahead
+            time.sleep(POLL_SECONDS)
+    finally:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def print_status():
+    running = held()
+    print(f"running ({len(running)} of {SLOTS} slots):")
+    for m in running:
+        minutes = int((time.time() - m.get("since", time.time())) // 60)
+        print(f"  pid {m.get('pid')}  {minutes} min  {m.get('cwd')}  $ {m.get('cmd')}")
+    tickets = waiting()
+    print(f"waiting: {len(tickets)}")
+    for name in tickets:
+        try:
+            with open(os.path.join(QUEUE, name)) as f:
+                m = json.load(f)
+            print(f"  pid {m['pid']}  {m['cwd']}  $ {m['cmd']}")
+        except (OSError, ValueError, KeyError):
+            pass
+
+
+def run(argv, slots):
+    fd = None
+    env = dict(os.environ)
+    if not env.get(HELD_ENV):
+        waited = []
+
+        def on_wait(ahead, busy):
+            waited.append(ahead)
+            print(f"[heavy] waiting: {ahead} ahead, {busy} of {slots} slots busy", file=sys.stderr, flush=True)
+
+        fd = acquire(describe(argv), slots, on_wait)
+        if waited:
+            print("[heavy] got a slot, starting", file=sys.stderr, flush=True)
+        env[HELD_ENV] = "1"
+    try:
+        proc = subprocess.Popen(argv, env=env)
+    except OSError as error:
+        print(f"heavy: {argv[0]}: {error.strerror}", file=sys.stderr)
+        return 127 if isinstance(error, FileNotFoundError) else 126
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda sig, _frame: proc.send_signal(sig))
+    code = proc.wait()
+    if fd is not None:
+        os.close(fd)
+    return code if code >= 0 else 128 - code
+
+
+def main(argv):
+    os.makedirs(QUEUE, exist_ok=True)
+    slots = SLOTS
+    if argv[:1] == ["-n"]:
+        if len(argv) < 2 or not argv[1].isdigit():
+            print("heavy: -n needs a number", file=sys.stderr)
+            return 2
+        slots, argv = max(1, min(MAX_SLOTS, int(argv[1]))), argv[2:]
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if argv == ["status"]:
+        print_status()
+        return 0
+    return run(argv, slots)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
